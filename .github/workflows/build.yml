@@ -1,0 +1,90 @@
+name: Build PZY WorldGen
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'PZY_SOURCE.zip'
+      - '.github/workflows/build.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Compile Minecraft 1.21.11 mod
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: gradle
+
+      - name: Set up Gradle 9.2.1
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: '9.2.1'
+
+      - name: Check and extract source archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -s PZY_SOURCE.zip
+          unzip -t PZY_SOURCE.zip
+          mkdir -p pzy-source
+          unzip -q PZY_SOURCE.zip -d pzy-source
+          test -f pzy-source/settings.gradle
+          test -f pzy-source/build.gradle
+          test -f pzy-source/src/main/resources/fabric.mod.json
+
+      - name: Validate project metadata
+        working-directory: pzy-source
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          mod = json.loads(Path('src/main/resources/fabric.mod.json').read_text(encoding='utf-8'))
+          mixins = json.loads(Path('src/main/resources/pzyworldgen.mixins.json').read_text(encoding='utf-8'))
+          assert mod['id'] == 'pzyworldgen'
+          assert mod['depends']['minecraft'] == '1.21.11'
+          assert mod['depends']['java'] == '>=21'
+          assert Path('src/main/resources/assets/pzyworldgen/icon.png').is_file()
+          for name in mixins['mixins']:
+              assert Path(f'src/main/java/com/pzy/worldgen/mixin/{name}.java').is_file(), name
+          print('PZY metadata, mixin list and icon: OK')
+          PY
+
+      - name: Build remapped Fabric JAR
+        working-directory: pzy-source
+        run: gradle --no-daemon clean build
+
+      - name: Collect final mod JAR
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p pzy-artifact
+          mapfile -t jars < <(find pzy-source/build/libs -maxdepth 1 -type f -name '*.jar' ! -name '*-sources.jar' ! -name '*-dev.jar' | sort)
+          if [ "${#jars[@]}" -ne 1 ]; then
+            echo "Expected exactly one remapped mod JAR, found ${#jars[@]}" >&2
+            printf '%s\n' "${jars[@]}" >&2
+            exit 1
+          fi
+          cp "${jars[0]}" pzy-artifact/
+          ls -lh pzy-artifact
+
+      - name: Upload JAR artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: PZY-WorldGen-Minecraft-1.21.11
+          path: pzy-artifact/*.jar
+          if-no-files-found: error
+          retention-days: 14
